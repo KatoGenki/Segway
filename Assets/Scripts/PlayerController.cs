@@ -62,7 +62,7 @@ public sealed class PlayerController : MonoBehaviour
     // デッドゾーン適用前の前後入力。UIで実際のマウス／スティック位置を表示する。
     private float rawForwardInput;
     // 現在フレームで見出し角を変える、左クリック=-1・右クリック=1の旋回入力値。
-    private float clickTurnInput;
+    private float turnInput;
     // 物理接触の回転と切り離した、前後移動に使うプレイヤーの見出し角度。
     private float headingYaw;
     // モデルに設定済みの向きや傾きを失わないため、開始時に保存するローカル回転。
@@ -140,15 +140,18 @@ public sealed class PlayerController : MonoBehaviour
         //SetCursorLock(lockCursorForMouseSteering);
     }
 
-    /// <summary>前後入力とクリック旋回を読み取り、ジャンプの入力バッファと見た目のリーンを更新します。</summary>
+    /// <summary>前後入力と旋回入力を読み取り、ジャンプの入力バッファと見た目のリーンを更新します。</summary>
     private void Update()
     {
         UpdateCursorLockState();
         forwardInput = ReadForwardInput();
-        clickTurnInput = ReadClickTurnInput();
+        Gamepad gamepad = Gamepad.current;
+        turnInput = ReadTurnInput(gamepad);
         riderAnimation?.SetForwardInput(forwardInput);
 
-        if (Keyboard.current != null && Keyboard.current.spaceKey.wasPressedThisFrame)
+        bool jumpPressed = Keyboard.current?.spaceKey.wasPressedThisFrame == true
+            || gamepad?.buttonSouth.wasPressedThisFrame == true; // XboxパッドのAボタン。
+        if (jumpPressed)
         {
             bufferedJumpTime = jumpBufferSeconds;
         }
@@ -160,11 +163,11 @@ public sealed class PlayerController : MonoBehaviour
         UpdateVisualLean();
     }
 
-    /// <summary>物理更新のタイミングでクリック旋回、前後移動、ジャンプを適用します。</summary>
+    /// <summary>物理更新のタイミングで旋回、前後移動、ジャンプを適用します。</summary>
     private void FixedUpdate()
     {
         ResolveTireGroundPenetration();
-        ApplyClickTurn();
+        ApplyTurn();
         TryJump();
         ApplyForwardMovement();
     }
@@ -211,16 +214,12 @@ public sealed class PlayerController : MonoBehaviour
         return Mathf.Sign(clampedInput) * rescaledInput;
     }
 
-    /// <summary>左クリックを左旋回、右クリックを右旋回として読み取ります。同時押しは旋回なしです。</summary>
-    private static float ReadClickTurnInput()
+    /// <summary>左クリックまたはLBで左旋回、右クリックまたはRBで右旋回。左右同時入力は相殺します。</summary>
+    private static float ReadTurnInput(Gamepad gamepad)
     {
-        if (Mouse.current == null)
-        {
-            return 0f;
-        }
-
-        bool turnLeft = Mouse.current.leftButton.isPressed;
-        bool turnRight = Mouse.current.rightButton.isPressed;
+        Mouse mouse = Mouse.current;
+        bool turnLeft = mouse?.leftButton.isPressed == true || gamepad?.leftShoulder.isPressed == true;
+        bool turnRight = mouse?.rightButton.isPressed == true || gamepad?.rightShoulder.isPressed == true;
         return turnLeft == turnRight ? 0f : (turnLeft ? -1f : 1f);
     }
 
@@ -245,10 +244,10 @@ public sealed class PlayerController : MonoBehaviour
         Cursor.visible = !shouldLock;
     }
 
-    /// <summary>クリック旋回に使う見出し角度を更新し、Colliderを持つ物理本体はY軸だけ回転させます。</summary>
-    private void ApplyClickTurn()
+    /// <summary>旋回に使う見出し角度を更新し、Colliderを持つ物理本体はY軸だけ回転させます。</summary>
+    private void ApplyTurn()
     {
-        headingYaw += clickTurnInput * clickTurnSpeed * Time.fixedDeltaTime;
+        headingYaw += turnInput * clickTurnSpeed * Time.fixedDeltaTime;
         body.rotation = Quaternion.Euler(0f, headingYaw, 0f);
     }
 
