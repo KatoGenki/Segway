@@ -28,7 +28,7 @@ public sealed class TireController : MonoBehaviour
     private Rigidbody vehicleBody;
 
     /// <summary>このタイヤが現在地面に接地しているかどうかを返します。</summary>
-    public bool IsGrounded => isGrounded;
+    public bool IsGrounded => isActiveAndEnabled && wheelCollider != null && wheelCollider.enabled && isGrounded;
 
     /// <summary>Inspector へ追加した直後に WheelCollider 参照を自動設定します。</summary>
     private void Reset()
@@ -50,7 +50,7 @@ public sealed class TireController : MonoBehaviour
     /// <summary>BoxCollider と MeshCollider を含む物理クエリで、このタイヤの接地状態を更新します。</summary>
     private void FixedUpdate()
     {
-        if (wheelCollider == null)
+        if (wheelCollider == null || !wheelCollider.enabled)
         {
             isGrounded = false;
             return;
@@ -59,17 +59,27 @@ public sealed class TireController : MonoBehaviour
         isGrounded = DetectGround();
     }
 
-    /// <summary>床面へタイヤが沈んだ量を返します。壁面では常に0を返します。</summary>
-    public float GetGroundPenetration()
+    /// <summary>床面の接地点とタイヤの沈み量を返します。隙間がある場合は負の値になります。</summary>
+    public bool TryGetGroundSupport(out RaycastHit hit, out float penetration)
     {
-        if (wheelCollider == null || !TryGetGroundHit(out RaycastHit hit))
+        penetration = 0f;
+        if (!TryGetGroundHit(out hit))
         {
-            return 0f;
+            return false;
         }
 
         // Rayの始点はタイヤ中心より上なので、そのオフセットを加えた距離が本来の接地点になる。
         float targetHitDistance = GetWorldTireRadius() + groundProbeStartOffset;
-        return Mathf.Max(0f, targetHitDistance - hit.distance);
+        penetration = targetHitDistance - hit.distance;
+        return true;
+    }
+
+    /// <summary>小さな段差を測る基準となる、タイヤ直下の走行可能な床面の高さを返します。</summary>
+    public bool TryGetGroundHeight(out float height)
+    {
+        bool foundGround = TryGetGroundHit(out RaycastHit hit);
+        height = hit.point.y;
+        return foundGround;
     }
 
     /// <summary>真下へのRaycastで、BoxCollider と MeshCollider を含む床面だけを検出します。</summary>
@@ -81,10 +91,24 @@ public sealed class TireController : MonoBehaviour
     /// <summary>真下にあり、かつ上向きの法線を持つ床面だけを取得します。</summary>
     private bool TryGetGroundHit(out RaycastHit groundHit)
     {
+        groundHit = default;
+        if (!isActiveAndEnabled || wheelCollider == null || !wheelCollider.enabled)
+        {
+            return false;
+        }
+
         float tireRadius = GetWorldTireRadius();
         // プレイヤーが前後へリーンしても、接地判定は常にワールド下方向へ行う。
         Vector3 probeDirection = Vector3.down;
-        Vector3 probeOrigin = transform.position - probeDirection * groundProbeStartOffset;
+        Vector3 tireCenter = transform.TransformPoint(wheelCollider.center);
+        if (vehicleBody != null)
+        {
+            // 描画用に補間された Transform から、物理ステップのタイヤ位置を復元する。
+            Transform bodyTransform = vehicleBody.transform;
+            Vector3 offset = Quaternion.Inverse(bodyTransform.rotation) * (tireCenter - bodyTransform.position);
+            tireCenter = vehicleBody.position + vehicleBody.rotation * offset;
+        }
+        Vector3 probeOrigin = tireCenter - probeDirection * groundProbeStartOffset;
         float probeDistance = tireRadius + groundProbeStartOffset + groundProbePadding;
         RaycastHit[] hits = Physics.RaycastAll(
             probeOrigin,
@@ -95,7 +119,6 @@ public sealed class TireController : MonoBehaviour
 
         bool hasGroundHit = false;
         float closestDistance = float.PositiveInfinity;
-        groundHit = default;
         foreach (RaycastHit hit in hits)
         {
             if (hit.collider.attachedRigidbody == vehicleBody)

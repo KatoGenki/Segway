@@ -12,6 +12,9 @@ public sealed class PlayerController : MonoBehaviour
     [Header("References")]
     // 物理移動・衝突判定を担当するプレイヤー本体のRigidbody。
     [SerializeField] private Rigidbody body;
+    // 指定した場合は、このカプセルの床との接触で移動とジャンプを許可する。
+    [SerializeField, Tooltip("指定時はカプセル接地、未指定時は子の TireController と WheelCollider を使用します。")]
+    private CapsuleCollider movementCapsule;
     // 本体の物理姿勢とは分けて、クリック旋回とリーン演出を表示する子モデル。
     [SerializeField] private Transform visualRoot;
     // 人物モデルの停止・前進・後退アニメーションへ前後入力を渡すコンポーネント。
@@ -28,12 +31,16 @@ public sealed class PlayerController : MonoBehaviour
     [SerializeField, Min(0f)] private float inputReductionDecelerationForce = 10f;
     // デッドゾーン内で前後の水平速度を落とす強さ。駆動中より強めに設定する。
     [SerializeField, Min(0f)] private float deadZoneDeceleration = 8f;
+    // 接地中に乗り越えられる低い段差の高さ。0 で段差補正を無効にする。
+    [SerializeField, Min(0f)] private float maxStepHeight = 0.12f;
 
     [Header("Jump")]
     // 地面から押し出すジャンプの瞬間的な力。
     [SerializeField, Min(0f)] private float jumpImpulse = 6.5f;
     // 着地直前に押したジャンプ入力を受け付ける猶予時間。
     [SerializeField, Min(0f)] private float jumpBufferSeconds = 0.12f;
+    // カプセル接地として扱う床面の最大傾斜角度。
+    [SerializeField, Range(0f, 89f)] private float maxCapsuleGroundAngle = 55f;
 
     [Header("Mouse input")]
     // 相対マウス移動を仮想スティック最大入力へ変換するための移動距離。小さいほど敏感。
@@ -79,10 +86,25 @@ public sealed class PlayerController : MonoBehaviour
     private float bufferedJumpTime;
     // ジャンプ中は壁へ押し付ける前後駆動を停止するための状態。
     private bool isJumping;
-    // 子タイヤから取得する、現在ジャンプ可能かどうかの状態。
+    // カプセルを指定していないプレイヤーで使う接地判定。
     private TireController[] tires;
+    // カプセルが床に接触した最後の物理時刻。
+    private float lastCapsuleGroundContactTime = float.NegativeInfinity;
+    // 段差の高さを測るため、直近の接地面の高さを記録する。
+    private float capsuleGroundHeight;
+    private Rigidbody capsuleGroundBody;
+    // 回転足場の接地点の速度。空中や静止床ではゼロ。
+    private Vector3 movingGroundVelocity;
+    // 停止した位置を皿の座標で保持し、固定の解除時に元の衝突検出方式へ戻す。
+    private Rigidbody movingGroundBody;
+    private Rigidbody stoppedGroundBody;
+    private Vector3 stoppedGroundOffset;
+    private CollisionDetectionMode collisionModeBeforeHold;
     // 直近の物理更新で接触した、移動を妨げる壁面の法線。
     private Vector3 blockingWallNormal;
+    // 進行を妨げた面の上に、乗れる床があるかを調べるための接触情報。
+    private Vector3 blockingWallPoint;
+    private Collider blockingWallCollider;
     // 壁面に触れた物理時刻。停止時に壁へ力を加えない判定に使う。
     private float lastWallContactFixedTime = float.NegativeInfinity;
     // 外周円を描くために実行時だけ生成する半透明テクスチャ。
@@ -96,6 +118,12 @@ public sealed class PlayerController : MonoBehaviour
     private const float WallBlockSpeedThreshold = 0.1f;
     // この値より水平に近い接触面を壁として扱う。
     private const float WallContactMaxUpDot = 0.35f;
+    // 段差の上面を測る位置は、側面から少し内側にずらす。
+    private const float StepProbeInset = 0.04f;
+    private const float StepClearance = 0.01f;
+    // 接地の補助は路面直近だけに限り、隙間を埋める追加の下降速度も抑える。
+    private const float DownhillGroundGap = 0.06f;
+    private const float MaxDownhillGapCorrectionSpeed = 0.6f;
 
     /// <summary>Inspectorから追加した直後に必要なRigidbody参照を自動設定します。</summary>
     private void Reset()
@@ -114,8 +142,8 @@ public sealed class PlayerController : MonoBehaviour
         // 衝突で発生する角速度は全軸で固定し、旋回は下のコードからY軸角度だけを明示的に設定する。
         body.constraints |= RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationY | RigidbodyConstraints.FreezeRotationZ;
         body.angularVelocity = Vector3.zero;
-        body.rotation = Quaternion.identity;
-        headingYaw = 0f;
+        // シーンで設定された本体の向きから、前後移動に使う水平角度を読み取る。
+        headingYaw = body.rotation.eulerAngles.y;
         if (visualRoot != null)
         {
             visualRootBaseLocalRotation = visualRoot.localRotation;
@@ -135,7 +163,19 @@ public sealed class PlayerController : MonoBehaviour
             riderAnimation = FindAnyObjectByType<SegwayRiderAnimation>();
         }
 
-        tires = GetComponentsInChildren<TireController>(true);
+        if (movementCapsule != null)
+        {
+            // 静止中も接触通知を受け取り、次の移動・ジャンプ入力を受け付ける。
+            body.sleepThreshold = 0f;
+        }
+        else
+        {
+            tires = GetComponentsInChildren<TireController>(true);
+            if (body.interpolation == RigidbodyInterpolation.None)
+            {
+                body.interpolation = RigidbodyInterpolation.Interpolate;
+            }
+        }
 
         //SetCursorLock(lockCursorForMouseSteering);
     }
@@ -166,10 +206,105 @@ public sealed class PlayerController : MonoBehaviour
     /// <summary>物理更新のタイミングで旋回、前後移動、ジャンプを適用します。</summary>
     private void FixedUpdate()
     {
-        ResolveTireGroundPenetration();
+        float driveInput = QuantizeForwardInput(forwardInput);
+        if (stoppedGroundBody != null && driveInput == 0f && bufferedJumpTime <= 0f
+            && TryFollowStoppedGround(out float platformYaw))
+        {
+            ApplyTurn(platformYaw);
+            return;
+        }
+
+        ReleaseStoppedGround();
+        movingGroundVelocity = Vector3.zero;
+        movingGroundBody = null;
+        RaycastHit tireSupport = default;
+        float tirePenetration = 0f;
+        if (movementCapsule == null)
+        {
+            ResolveTireGroundPenetration(out tireSupport, out tirePenetration);
+        }
+        else if (IsGrounded())
+        {
+            TrySetMovingGround(capsuleGroundBody);
+        }
         ApplyTurn();
-        TryJump();
-        ApplyForwardMovement();
+        if (!TryJump())
+        {
+            ApplyForwardMovement(driveInput);
+            FollowDownhillGround(tireSupport, Mathf.Max(-tirePenetration, 0f));
+        }
+    }
+
+    private void OnDisable()
+    {
+        ReleaseStoppedGround();
+    }
+
+    /// <summary>車体を皿と同じ物理ステップで動かし、停止した相対位置を保ちます。</summary>
+    private bool TryFollowStoppedGround(out float platformYaw)
+    {
+        platformYaw = 0f;
+        if (!stoppedGroundBody.gameObject.activeInHierarchy)
+        {
+            return false;
+        }
+
+        Vector3 stoppedPosition = stoppedGroundBody.position + stoppedGroundBody.rotation * stoppedGroundOffset;
+        if (!TryGetGroundMotion(stoppedGroundBody, stoppedPosition, out Vector3 supportVelocity, out Quaternion rotationDelta))
+        {
+            return false;
+        }
+
+        movingGroundVelocity = supportVelocity;
+        body.MovePosition(stoppedPosition + supportVelocity * Time.fixedDeltaTime);
+        Vector3 heading = Quaternion.Euler(0f, headingYaw, 0f) * Vector3.forward;
+        Vector3 nextHeading = Vector3.ProjectOnPlane(rotationDelta * heading, Vector3.up);
+        platformYaw = Vector3.SignedAngle(heading, nextHeading, Vector3.up);
+        if (movementCapsule != null)
+        {
+            // 固定中はキネマティック同士なので、解除直後に使う接地状態を追従処理から維持する。
+            capsuleGroundBody = stoppedGroundBody;
+            lastCapsuleGroundContactTime = Time.fixedTime;
+        }
+        return true;
+    }
+
+    /// <summary>自転する床と円軌道を移動する足場から、次の物理更新の移動量を取得します。</summary>
+    private static bool TryGetGroundMotion(Rigidbody supportBody, Vector3 point,
+        out Vector3 velocity, out Quaternion rotationDelta)
+    {
+        velocity = Vector3.zero;
+        rotationDelta = Quaternion.identity;
+        if (supportBody == null || !supportBody.isKinematic)
+        {
+            return false;
+        }
+
+        if (supportBody.TryGetComponent(out CompassOrbit orbit) && orbit.TryGetSupportVelocity(point, out velocity))
+        {
+            return true;
+        }
+
+        SelfRotation selfRotation = supportBody.GetComponentInParent<SelfRotation>();
+        return selfRotation != null && selfRotation.TryGetSupportMotion(supportBody, point, out velocity, out rotationDelta);
+    }
+
+    /// <summary>固定を解除し、皿の移動速度を引き継いで走行やジャンプに戻ります。</summary>
+    private void ReleaseStoppedGround()
+    {
+        // Unityでは破棄された参照もnullと等しくなるため、固定状態の判定には実参照を使う。
+        if (ReferenceEquals(stoppedGroundBody, null))
+        {
+            return;
+        }
+
+        stoppedGroundBody = null;
+        if (body != null)
+        {
+            body.isKinematic = false;
+            body.collisionDetectionMode = collisionModeBeforeHold;
+            body.linearVelocity = movingGroundVelocity;
+        }
     }
 
     /// <summary>左スティックまたは相対マウス移動を、前後入力として読み取ります。</summary>
@@ -177,11 +312,13 @@ public sealed class PlayerController : MonoBehaviour
     {
         Vector2 gamepadInput = Gamepad.current != null ? Gamepad.current.leftStick.ReadValue() : Vector2.zero;
 
-        // 実機の左スティックを前後へ倒している間は、その縦軸入力を優先する。
-        if (Mathf.Abs(gamepadInput.y) > 0.0001f)
+        // デッドゾーンと駆動の丸めを通るスティック入力だけを優先する。
+        // 中立付近のノイズで、マウスの前後入力を上書きしない。
+        float gamepadForward = ApplyForwardInputDeadZone(gamepadInput.y);
+        if (QuantizeForwardInput(gamepadForward) != 0f)
         {
             rawForwardInput = Mathf.Clamp(gamepadInput.y, -1f, 1f);
-            return ApplyForwardInputDeadZone(rawForwardInput);
+            return gamepadForward;
         }
 
         if (Mouse.current == null)
@@ -245,44 +382,71 @@ public sealed class PlayerController : MonoBehaviour
     }
 
     /// <summary>旋回に使う見出し角度を更新し、Colliderを持つ物理本体はY軸だけ回転させます。</summary>
-    private void ApplyTurn()
+    private void ApplyTurn(float platformYaw = 0f)
     {
-        headingYaw += turnInput * clickTurnSpeed * Time.fixedDeltaTime;
-        body.rotation = Quaternion.Euler(0f, headingYaw, 0f);
+        RotateHeading(platformYaw + turnInput * clickTurnSpeed * Time.fixedDeltaTime);
     }
 
-    /// <summary>左右どちらかのタイヤが接地中なら、0.05刻みの前後入力に応じた駆動力を加えます。</summary>
-    private void ApplyForwardMovement()
+    private void RotateHeading(float yawStep)
+    {
+        if (yawStep == 0f)
+        {
+            return;
+        }
+
+        // 現在の姿勢にワールドY軸の旋回を加え、シーンで設定した傾きも維持する。
+        headingYaw += yawStep;
+        Quaternion nextRotation = Quaternion.AngleAxis(yawStep, Vector3.up) * body.rotation;
+        if (body.isKinematic)
+        {
+            body.MoveRotation(nextRotation);
+        }
+        else
+        {
+            body.rotation = nextRotation;
+        }
+    }
+
+    /// <summary>接地中なら、0.05刻みの前後入力に応じた駆動力を加えます。</summary>
+    private void ApplyForwardMovement(float quantizedForwardInput)
     {
         if (isJumping)
         {
             // 上昇中、または空中にいる間は前後駆動を止めて壁登りを防ぐ。
-            if (body.linearVelocity.y > 0f || !HasGroundedTire())
+            if (body.linearVelocity.y - movingGroundVelocity.y > 0f || !IsGrounded())
             {
                 return;
             }
 
-            // 下降してタイヤが再び地面へ触れた時点で、通常の前後駆動を再開する。
+            // 下降して再び地面へ触れた時点で、通常の前後駆動を再開する。
             isJumping = false;
         }
 
         // 空中では新しい移動速度を与えず、現在の慣性だけを維持する。
-        if (!HasGroundedTire())
+        if (!IsGrounded())
         {
             return;
         }
 
         Vector3 headingForward = Quaternion.Euler(0f, headingYaw, 0f) * Vector3.forward;
-        // 前後入力を0.05刻みに丸め、その刻みに対応する駆動力だけを使用する。
-        float quantizedForwardInput = QuantizeForwardInput(forwardInput);
-        if (Mathf.Abs(quantizedForwardInput) <= 0.0001f)
+        if (quantizedForwardInput == 0f)
         {
             ApplyDeadZoneDeceleration();
             return;
         }
 
-        float currentForwardSpeed = Vector3.Dot(body.linearVelocity, headingForward);
-        if (IsStoppedAgainstWall(headingForward, quantizedForwardInput))
+        Vector3 velocity = body.linearVelocity;
+        Vector3 relativeVelocity = velocity - movingGroundVelocity;
+        if (turnInput == 0f && !body.isKinematic)
+        {
+            // 接地して直進する間は、足場に対する横速度だけを除き、前後速度と上下速度を保つ。
+            Vector3 headingRight = Vector3.Cross(Vector3.up, headingForward);
+            Vector3 lateralVelocity = Vector3.Project(relativeVelocity, headingRight);
+            body.linearVelocity = velocity - lateralVelocity;
+        }
+
+        float currentForwardSpeed = Vector3.Dot(relativeVelocity, headingForward);
+        if (IsStoppedAgainstWall(headingForward, quantizedForwardInput) && !TryStepOver())
         {
             // 停止したまま壁を押す入力では、接触解決による上方向への押し出しを発生させない。
             return;
@@ -329,28 +493,62 @@ public sealed class PlayerController : MonoBehaviour
     private void ApplyDeadZoneDeceleration()
     {
         Vector3 horizontalVelocity = new(body.linearVelocity.x, 0f, body.linearVelocity.z);
-        Vector3 nextHorizontalVelocity = Vector3.MoveTowards(
-            horizontalVelocity,
-            Vector3.zero,
-            deadZoneDeceleration * Time.fixedDeltaTime);
+        Vector3 groundHorizontalVelocity = new(movingGroundVelocity.x, 0f, movingGroundVelocity.z);
+        float decelerationStep = deadZoneDeceleration * Time.fixedDeltaTime;
+        if (movingGroundBody != null && !body.isKinematic
+            && (horizontalVelocity - groundHorizontalVelocity).sqrMagnitude <= decelerationStep * decelerationStep)
+        {
+            stoppedGroundBody = movingGroundBody;
+            stoppedGroundOffset = Quaternion.Inverse(stoppedGroundBody.rotation)
+                * (body.position - stoppedGroundBody.position);
+            collisionModeBeforeHold = body.collisionDetectionMode;
+            // キネマティック中も衝突判定を有効にし、接触で車体が押し流されるのを防ぐ。
+            body.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
+            body.isKinematic = true;
+            if (TryFollowStoppedGround(out float platformYaw))
+            {
+                RotateHeading(platformYaw);
+                return;
+            }
+
+            ReleaseStoppedGround();
+        }
+
+        Vector3 nextHorizontalVelocity = Vector3.MoveTowards(horizontalVelocity, groundHorizontalVelocity, decelerationStep);
         body.linearVelocity = nextHorizontalVelocity + Vector3.up * body.linearVelocity.y;
     }
 
-    /// <summary>タイヤが床面へ沈んだ分だけ上へ戻し、壁面では補正しません。</summary>
-    private void ResolveTireGroundPenetration()
+    /// <summary>タイヤの沈みを補正し、回転足場に乗っている間は接地点の速度に合わせます。</summary>
+    private void ResolveTireGroundPenetration(out RaycastHit support, out float largestPenetration)
     {
-        if (isJumping || body.linearVelocity.y > 0f)
+        largestPenetration = float.NegativeInfinity;
+        support = default;
+        foreach (TireController tire in tires)
         {
+            if (tire.TryGetGroundSupport(out RaycastHit hit, out float penetration) && penetration > largestPenetration)
+            {
+                largestPenetration = penetration;
+                support = hit;
+            }
+        }
+
+        // 足場へ着地するまでは通常の落下を続け、上昇中はジャンプの速度を優先する。
+        if (largestPenetration >= -0.03f && TrySetMovingGround(support.rigidbody))
+        {
+            if (movingGroundBody == null)
+            {
+                return;
+            }
+
+            // 高さの誤差は速度で戻し、毎ステップの位置の押し戻しによる震えを避ける。
+            float correctionSpeed = Mathf.Clamp(largestPenetration * 15f, -0.5f, 0.5f);
+            Vector3 velocity = body.linearVelocity;
+            velocity.y = movingGroundVelocity.y + correctionSpeed;
+            body.linearVelocity = velocity;
             return;
         }
 
-        float largestPenetration = 0f;
-        foreach (TireController tire in tires)
-        {
-            largestPenetration = Mathf.Max(largestPenetration, tire.GetGroundPenetration());
-        }
-
-        if (largestPenetration <= 0.0001f)
+        if (isJumping || body.linearVelocity.y > 0f || largestPenetration <= 0.0001f)
         {
             return;
         }
@@ -362,57 +560,225 @@ public sealed class PlayerController : MonoBehaviour
         }
     }
 
-    /// <summary>停止状態で前方または後方の壁を押している場合にtrueを返します。</summary>
-    private bool IsStoppedAgainstWall(Vector3 headingForward, float input)
+    private bool TrySetMovingGround(Rigidbody supportBody)
     {
-        if (Time.fixedTime - lastWallContactFixedTime > Time.fixedDeltaTime * 1.5f)
+        if (!TryGetGroundMotion(supportBody, body.position, out movingGroundVelocity, out _))
         {
             return false;
         }
 
-        Vector3 horizontalVelocity = new(body.linearVelocity.x, 0f, body.linearVelocity.z);
+        if (!isJumping || body.linearVelocity.y <= movingGroundVelocity.y)
+        {
+            movingGroundBody = supportBody;
+        }
+        return true;
+    }
+
+    /// <summary>下り方向へ走行しているときだけ、近くの路面の傾きに上下速度を合わせます。</summary>
+    private void FollowDownhillGround(RaycastHit tireSupport, float tireGroundGap)
+    {
+        if (isJumping || body.isKinematic || movingGroundBody != null)
+        {
+            return;
+        }
+
+        Vector3 velocity = body.linearVelocity;
+        Vector3 horizontalVelocity = new(velocity.x, 0f, velocity.z);
+        if (horizontalVelocity.sqrMagnitude < 0.25f)
+        {
+            return;
+        }
+
+        Vector3 normal;
+        float gap;
+        if (movementCapsule != null)
+        {
+            // 直近まで接地していた場合だけ、カプセルのすぐ下に続く路面を探す。
+            if (!IsGrounded()
+                || !body.SweepTest(Vector3.down, out RaycastHit hit, DownhillGroundGap, QueryTriggerInteraction.Ignore)
+                || hit.normal.y < Mathf.Cos(maxCapsuleGroundAngle * Mathf.Deg2Rad))
+            {
+                return;
+            }
+
+            normal = hit.normal;
+            gap = hit.distance;
+        }
+        else
+        {
+            if (tireSupport.collider == null || tireGroundGap > DownhillGroundGap)
+            {
+                return;
+            }
+
+            normal = tireSupport.normal;
+            gap = tireGroundGap;
+        }
+
+        // 路面に沿う上下速度を求め、平地・上り坂・路面を横切る走行では補助しない。
+        float slopeVerticalSpeed = -Vector3.Dot(normal, horizontalVelocity) / normal.y;
+        if (slopeVerticalSpeed >= -0.05f)
+        {
+            return;
+        }
+
+        float gapCorrectionSpeed = Mathf.Min(gap / Time.fixedDeltaTime, MaxDownhillGapCorrectionSpeed);
+        float targetVerticalSpeed = slopeVerticalSpeed - gapCorrectionSpeed;
+        if (velocity.y > targetVerticalSpeed)
+        {
+            velocity.y = targetVerticalSpeed;
+            body.linearVelocity = velocity;
+        }
+    }
+
+    /// <summary>停止状態で前方または後方の壁を押している場合にtrueを返します。</summary>
+    private bool IsStoppedAgainstWall(Vector3 headingForward, float input)
+    {
+        if (blockingWallCollider == null || Time.fixedTime - lastWallContactFixedTime > Time.fixedDeltaTime * 1.5f)
+        {
+            return false;
+        }
+
+        Vector3 relativeVelocity = body.linearVelocity - movingGroundVelocity;
+        Vector3 horizontalVelocity = new(relativeVelocity.x, 0f, relativeVelocity.z);
         if (horizontalVelocity.magnitude > WallBlockSpeedThreshold)
         {
             return false;
         }
 
         Vector3 driveDirection = headingForward * Mathf.Sign(input);
-        return Vector3.Dot(driveDirection, -blockingWallNormal) > 0.5f;
+        Vector3 outward = Vector3.ProjectOnPlane(blockingWallNormal, Vector3.up).normalized;
+        if (Vector3.Dot(driveDirection, -outward) <= 0.5f
+            || !TryGetStepGroundHeight(out float groundHeight))
+        {
+            return false;
+        }
+
+        // 床の継ぎ目にも横向きの接触が出る。路面より上に側面が実在するときだけ駆動を止める。
+        Vector3 probeOrigin = blockingWallPoint + outward * StepProbeInset;
+        probeOrigin.y = Mathf.Max(blockingWallPoint.y, groundHeight + StepClearance);
+        return blockingWallCollider.Raycast(new Ray(probeOrigin, -outward), out RaycastHit side, StepProbeInset * 2f)
+            && Mathf.Abs(side.normal.y) <= WallContactMaxUpDot;
     }
 
-    /// <summary>壁に当たった事実だけを記録し、次の物理更新で壁へ押す駆動力を止めます。</summary>
-    private void OnCollisionStay(Collision collision)
+    /// <summary>進行を妨げた低い段差に乗れる上面があり、上方に空間があれば本体を持ち上げます。</summary>
+    private bool TryStepOver()
     {
-        foreach (ContactPoint contact in collision.contacts)
+        if (maxStepHeight <= 0f || blockingWallCollider == null || !TryGetStepGroundHeight(out float groundHeight))
         {
-            if (Mathf.Abs(Vector3.Dot(contact.normal, Vector3.up)) > WallContactMaxUpDot)
+            return false;
+        }
+
+        Vector3 inward = -Vector3.ProjectOnPlane(blockingWallNormal, Vector3.up).normalized;
+        Vector3 probeOrigin = blockingWallPoint + inward * StepProbeInset;
+        probeOrigin.y = groundHeight + maxStepHeight + StepClearance;
+        float minGroundUpDot = Mathf.Cos(maxCapsuleGroundAngle * Mathf.Deg2Rad);
+        if (!blockingWallCollider.Raycast(new Ray(probeOrigin, Vector3.down),
+                out RaycastHit top, maxStepHeight + StepClearance)
+            || Vector3.Dot(top.normal, Vector3.up) < minGroundUpDot)
+        {
+            return false;
+        }
+
+        float stepHeight = top.point.y - groundHeight;
+        if (stepHeight <= StepClearance || stepHeight > maxStepHeight)
+        {
+            return false;
+        }
+
+        float lift = stepHeight + StepClearance;
+        if (body.SweepTest(Vector3.up, out _, lift, QueryTriggerInteraction.Ignore))
+        {
+            return false;
+        }
+
+        // 横方向は通常の駆動と衝突判定に任せ、小さな段差の高さだけを補正する。
+        body.position += Vector3.up * lift;
+        return true;
+    }
+
+    /// <summary>カプセルの接触点、またはタイヤの真下にある床面の高さを返します。</summary>
+    private bool TryGetStepGroundHeight(out float groundHeight)
+    {
+        if (movementCapsule != null)
+        {
+            groundHeight = capsuleGroundHeight;
+            return IsGrounded();
+        }
+
+        groundHeight = float.NegativeInfinity;
+        foreach (TireController tire in tires)
+        {
+            if (tire.TryGetGroundHeight(out float tireGroundHeight))
             {
-                continue;
+                groundHeight = Mathf.Max(groundHeight, tireGroundHeight);
+            }
+        }
+
+        return !float.IsNegativeInfinity(groundHeight);
+    }
+
+    private void OnCollisionEnter(Collision collision) => RecordContacts(collision);
+
+    private void OnCollisionStay(Collision collision) => RecordContacts(collision);
+
+    /// <summary>カプセルの床接触と、駆動を妨げる壁面を記録します。</summary>
+    private void RecordContacts(Collision collision)
+    {
+        float minGroundUpDot = Mathf.Cos(maxCapsuleGroundAngle * Mathf.Deg2Rad);
+        bool recordedWall = false;
+        for (int i = 0; i < collision.contactCount; i++)
+        {
+            ContactPoint contact = collision.GetContact(i);
+            float upDot = Vector3.Dot(contact.normal, Vector3.up);
+            // 車輪部分の子カプセルも、プレイヤー本体と同じ Rigidbody に属する床接触として扱う。
+            if (movementCapsule != null
+                && upDot >= minGroundUpDot
+                && contact.thisCollider is CapsuleCollider capsule
+                && capsule.attachedRigidbody == body)
+            {
+                if (lastCapsuleGroundContactTime != Time.fixedTime || contact.point.y >= capsuleGroundHeight)
+                {
+                    capsuleGroundHeight = contact.point.y;
+                    capsuleGroundBody = contact.otherCollider.attachedRigidbody;
+                }
+                lastCapsuleGroundContactTime = Time.fixedTime;
             }
 
-            blockingWallNormal = contact.normal;
-            lastWallContactFixedTime = Time.fixedTime;
-            return;
+            if (!recordedWall && Mathf.Abs(upDot) <= WallContactMaxUpDot)
+            {
+                blockingWallNormal = contact.normal;
+                blockingWallPoint = contact.point;
+                blockingWallCollider = contact.otherCollider;
+                lastWallContactFixedTime = Time.fixedTime;
+                recordedWall = true;
+            }
         }
     }
 
-    /// <summary>左右いずれかのタイヤが接地中かつ、バッファ中のジャンプ入力があるときだけジャンプします。</summary>
-    private void TryJump()
+    /// <summary>接地中かつ、バッファ中のジャンプ入力があるときだけジャンプします。</summary>
+    private bool TryJump()
     {
-        if (isJumping || !HasGroundedTire() || bufferedJumpTime <= 0f)
+        if (isJumping || !IsGrounded() || bufferedJumpTime <= 0f)
         {
-            return;
+            return false;
         }
 
         bufferedJumpTime = 0f;
         isJumping = true;
         // ジャンプ前の水平速度を維持し、走行中の慣性を空中へ引き継ぐ。
         body.AddForce(Vector3.up * jumpImpulse, ForceMode.Impulse);
+        return true;
     }
 
-    /// <summary>左右どちらかのタイヤが接地しているときだけ true を返します。</summary>
-    private bool HasGroundedTire()
+    /// <summary>カプセルが指定されていれば直前の物理ステップの床接触、その他はタイヤの接地を使います。</summary>
+    private bool IsGrounded()
     {
+        if (movementCapsule != null)
+        {
+            return Time.fixedTime - lastCapsuleGroundContactTime <= Time.fixedDeltaTime * 1.5f;
+        }
+
         foreach (TireController tire in tires)
         {
             if (tire.IsGrounded)
@@ -454,14 +820,14 @@ public sealed class PlayerController : MonoBehaviour
         }
     }
 
-    /// <summary>未設定のvisualRootの代わりに、タイヤ以外の表示用直下モデルを記録します。</summary>
+    /// <summary>未設定のvisualRootの代わりに、Colliderを含まない直下の表示モデルを記録します。</summary>
     private void CacheAutomaticVisualRoots()
     {
         int visualRootCount = 0;
         for (int i = 0; i < transform.childCount; i++)
         {
             Transform child = transform.GetChild(i);
-            if (child.GetComponent<TireController>() == null && child.GetComponent<WheelCollider>() == null)
+            if (child.GetComponentInChildren<Collider>(true) == null)
             {
                 visualRootCount++;
             }
@@ -475,7 +841,7 @@ public sealed class PlayerController : MonoBehaviour
         for (int i = 0; i < transform.childCount; i++)
         {
             Transform child = transform.GetChild(i);
-            if (child.GetComponent<TireController>() != null || child.GetComponent<WheelCollider>() != null)
+            if (child.GetComponentInChildren<Collider>(true) != null)
             {
                 continue;
             }

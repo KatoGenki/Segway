@@ -359,6 +359,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::PlayerController
   body: {fileID: 5944742943054992117}
+  movementCapsule: {fileID: 0}
   visualRoot: {fileID: 0}
   riderAnimation: {fileID: 7915041799751179209}
   maxForwardSpeed: 10
