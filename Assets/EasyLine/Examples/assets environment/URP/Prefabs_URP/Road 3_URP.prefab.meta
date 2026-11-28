@@ -1,0 +1,14 @@
+fileFormatVersion: 2
+guid: 612b82da776efac4fad5f945bf8282fe
+PrefabImporter:
+  externalObjects: {}
+  userData: 
+  assetBundleName: 
+  assetBundleVariant: 
+AssetOrigin:
+  serializedVersion: 1
+  productId: 369986
+  packageName: EasyLine - Spline Mesh Deformer with layer system
+  packageVersion: 1.3
+  assetPath: Assets/EasyLine/Examples/assets environment/URP/Prefabs_URP/Road 3_URP.prefab
+  uploadId: 962876

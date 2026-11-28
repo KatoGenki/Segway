@@ -1,0 +1,14 @@
+fileFormatVersion: 2
+guid: 38224a793ba19c44fb45130676186bb7
+PrefabImporter:
+  externalObjects: {}
+  userData: 
+  assetBundleName: 
+  assetBundleVariant: 
+AssetOrigin:
+  serializedVersion: 1
+  productId: 369986
+  packageName: EasyLine - Spline Mesh Deformer with layer system
+  packageVersion: 1.3
+  assetPath: Assets/EasyLine/Examples/assets environment/HDRP/Prefabs_HDRP/Ramp_HDRP.prefab
+  uploadId: 962876

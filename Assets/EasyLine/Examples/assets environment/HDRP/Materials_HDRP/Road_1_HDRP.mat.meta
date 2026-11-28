@@ -1,0 +1,15 @@
+fileFormatVersion: 2
+guid: 4b98596520a9cb54c9d030997506fa03
+NativeFormatImporter:
+  externalObjects: {}
+  mainObjectFileID: 2100000
+  userData: 
+  assetBundleName: 
+  assetBundleVariant: 
+AssetOrigin:
+  serializedVersion: 1
+  productId: 369986
+  packageName: EasyLine - Spline Mesh Deformer with layer system
+  packageVersion: 1.3
+  assetPath: Assets/EasyLine/Examples/assets environment/HDRP/Materials_HDRP/Road_1_HDRP.mat
+  uploadId: 962876
