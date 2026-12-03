@@ -27,6 +27,8 @@ public sealed class PlayerController : MonoBehaviour
     [SerializeField, Min(0f)] private float clickTurnSpeed = 120f;
     // Inputが最大値のときに加える前後の駆動力。Inputは0.05刻みでこの力へ反映される。
     [SerializeField, Min(0f)] private float maxDriveForce = 20f;
+    [SerializeField, Min(0f), Tooltip("下り坂で後退を始めたときに、速度の上限を増やす速さ（m/s²）。0で制限なし。")]
+    private float reverseDownhillAcceleration;
     // 同じ前後方向のままInputを弱めたとき、目標速度まで一定で加える減速力。
     [SerializeField, Min(0f)] private float inputReductionDecelerationForce = 10f;
     // デッドゾーン内で前後の水平速度を落とす強さ。駆動中より強めに設定する。
@@ -66,6 +68,8 @@ public sealed class PlayerController : MonoBehaviour
 
     // 現在フレームで物理移動へ渡す、前後方向だけの入力値。
     private float forwardInput;
+    // 下りで始まった後退の速度上限。路面の継ぎ目を通過しても同じ後退入力の間は維持する。
+    private float reverseDownhillSpeedLimit = -1f;
     // デッドゾーン適用前の前後入力。UIで実際のマウス／スティック位置を表示する。
     private float rawForwardInput;
     // 現在フレームで見出し角を変える、左クリック=-1・右クリック=1の旋回入力値。
@@ -93,8 +97,12 @@ public sealed class PlayerController : MonoBehaviour
     // 段差の高さを測るため、直近の接地面の高さを記録する。
     private float capsuleGroundHeight;
     private Rigidbody capsuleGroundBody;
+    private Collider capsuleGroundCollider;
     // 回転足場の接地点の速度。空中や静止床ではゼロ。
     private Vector3 movingGroundVelocity;
+    private ConveyorBelt conveyorSupport;
+    // 車体に取り込んだ搬送速度。ベルト速度の変化分だけを加え、入力による走行速度と区別する。
+    private Vector3 conveyorCarryVelocity;
     // 停止した位置を皿の座標で保持し、固定の解除時に元の衝突検出方式へ戻す。
     private Rigidbody movingGroundBody;
     private Rigidbody stoppedGroundBody;
@@ -124,6 +132,8 @@ public sealed class PlayerController : MonoBehaviour
     // 接地の補助は路面直近だけに限り、隙間を埋める追加の下降速度も抑える。
     private const float DownhillGroundGap = 0.06f;
     private const float MaxDownhillGapCorrectionSpeed = 0.6f;
+    // 接触ソルバーで支えられる微小な沈みでは、車体位置を毎ステップ書き換えない。
+    private const float TirePenetrationTolerance = 0.008f;
 
     /// <summary>Inspectorから追加した直後に必要なRigidbody参照を自動設定します。</summary>
     private void Reset()
@@ -207,9 +217,16 @@ public sealed class PlayerController : MonoBehaviour
     private void FixedUpdate()
     {
         float driveInput = QuantizeForwardInput(forwardInput);
+        if (driveInput != 0f && body.IsSleeping())
+        {
+            // 停止中にスリープしても、入力を受けたら床との接触を再取得できるようにする。
+            body.WakeUp();
+        }
+
         if (stoppedGroundBody != null && driveInput == 0f && bufferedJumpTime <= 0f
             && TryFollowStoppedGround(out float platformYaw))
         {
+            conveyorCarryVelocity = Vector3.zero;
             ApplyTurn(platformYaw);
             return;
         }
@@ -217,6 +234,7 @@ public sealed class PlayerController : MonoBehaviour
         ReleaseStoppedGround();
         movingGroundVelocity = Vector3.zero;
         movingGroundBody = null;
+        conveyorSupport = null;
         RaycastHit tireSupport = default;
         float tirePenetration = 0f;
         if (movementCapsule == null)
@@ -225,12 +243,13 @@ public sealed class PlayerController : MonoBehaviour
         }
         else if (IsGrounded())
         {
-            TrySetMovingGround(capsuleGroundBody);
+            TrySetMovingGround(capsuleGroundBody, capsuleGroundCollider);
         }
         ApplyTurn();
+        ApplyConveyorMotion();
         if (!TryJump())
         {
-            ApplyForwardMovement(driveInput);
+            ApplyForwardMovement(driveInput, tireSupport.normal);
             FollowDownhillGround(tireSupport, Mathf.Max(-tirePenetration, 0f));
         }
     }
@@ -264,6 +283,7 @@ public sealed class PlayerController : MonoBehaviour
         {
             // 固定中はキネマティック同士なので、解除直後に使う接地状態を追従処理から維持する。
             capsuleGroundBody = stoppedGroundBody;
+            capsuleGroundCollider = null;
             lastCapsuleGroundContactTime = Time.fixedTime;
         }
         return true;
@@ -408,12 +428,20 @@ public sealed class PlayerController : MonoBehaviour
     }
 
     /// <summary>接地中なら、0.05刻みの前後入力に応じた駆動力を加えます。</summary>
-    private void ApplyForwardMovement(float quantizedForwardInput)
+    private void ApplyForwardMovement(float quantizedForwardInput, Vector3 groundNormal)
     {
+        if (quantizedForwardInput >= 0f || isJumping)
+        {
+            reverseDownhillSpeedLimit = -1f;
+        }
+
+        bool grounded = IsGrounded();
+        // 車輪のRayが端から外れても、車体が床に支えられていれば入力で抜け出せる。
+        bool hasDriveSupport = grounded || (quantizedForwardInput != 0f && HasRecentCapsuleGroundContact());
         if (isJumping)
         {
             // 上昇中、または空中にいる間は前後駆動を止めて壁登りを防ぐ。
-            if (body.linearVelocity.y - movingGroundVelocity.y > 0f || !IsGrounded())
+            if (body.linearVelocity.y - movingGroundVelocity.y > 0f || !hasDriveSupport)
             {
                 return;
             }
@@ -423,7 +451,7 @@ public sealed class PlayerController : MonoBehaviour
         }
 
         // 空中では新しい移動速度を与えず、現在の慣性だけを維持する。
-        if (!IsGrounded())
+        if (!hasDriveSupport)
         {
             return;
         }
@@ -460,6 +488,7 @@ public sealed class PlayerController : MonoBehaviour
         if (inputOpposesCurrentMotion)
         {
             // 前後を切り替える場合も、前進加速と同じくInputに比例した駆動力を使う。
+            reverseDownhillSpeedLimit = -1f;
             body.AddForce(headingForward * (quantizedForwardInput * maxDriveForce), ForceMode.Force);
             return;
         }
@@ -467,7 +496,33 @@ public sealed class PlayerController : MonoBehaviour
         if (inputRequestsLowerSameDirectionSpeed)
         {
             // 同方向のままInputを戻したときは、速度の向きと反対へ一定の減速力を加える。
+            if (reverseDownhillSpeedLimit >= 0f)
+            {
+                reverseDownhillSpeedLimit = Mathf.Min(reverseDownhillSpeedLimit, -targetForwardSpeed);
+            }
+
             body.AddForce(headingForward * (-Mathf.Sign(currentForwardSpeed) * inputReductionDecelerationForce), ForceMode.Force);
+            return;
+        }
+
+        if (quantizedForwardInput < 0f && reverseDownhillAcceleration > 0f
+            && (reverseDownhillSpeedLimit >= 0f || Vector3.Dot(-headingForward, groundNormal) > 0.03f))
+        {
+            // 下り坂で重力や床との接触によって増えた後退速度も、次の駆動更新で制限する。
+            float reverseSpeed = -currentForwardSpeed;
+            float input = -quantizedForwardInput;
+            float acceleration = reverseDownhillAcceleration * input;
+            if (reverseDownhillSpeedLimit < 0f)
+            {
+                // 発進直後の速度の立ち上がりを、前進時の実測に合わせる。
+                reverseDownhillSpeedLimit = reverseSpeed + acceleration * 0.25f;
+            }
+
+            reverseDownhillSpeedLimit = Mathf.Min(-targetForwardSpeed,
+                reverseDownhillSpeedLimit + acceleration * Time.fixedDeltaTime);
+            float driveStep = maxDriveForce * input / body.mass * Time.fixedDeltaTime;
+            float nextSpeed = Mathf.Min(reverseDownhillSpeedLimit, reverseSpeed + driveStep);
+            body.linearVelocity += headingForward * (reverseSpeed - nextSpeed);
             return;
         }
 
@@ -522,18 +577,31 @@ public sealed class PlayerController : MonoBehaviour
     private void ResolveTireGroundPenetration(out RaycastHit support, out float largestPenetration)
     {
         largestPenetration = float.NegativeInfinity;
+        float bestBeltContact = -0.03f;
         support = default;
         foreach (TireController tire in tires)
         {
-            if (tire.TryGetGroundSupport(out RaycastHit hit, out float penetration) && penetration > largestPenetration)
+            if (!tire.TryGetGroundSupport(out RaycastHit hit, out float penetration))
+            {
+                continue;
+            }
+
+            if (penetration > largestPenetration)
             {
                 largestPenetration = penetration;
                 support = hit;
             }
+
+            // 高さを支えるタイヤとは別に、ベルトに接地したタイヤを記録する。
+            if (penetration >= bestBeltContact && TryGetConveyor(hit.collider, out ConveyorBelt belt))
+            {
+                conveyorSupport = belt;
+                bestBeltContact = penetration;
+            }
         }
 
         // 足場へ着地するまでは通常の落下を続け、上昇中はジャンプの速度を優先する。
-        if (largestPenetration >= -0.03f && TrySetMovingGround(support.rigidbody))
+        if (largestPenetration >= -0.03f && TrySetMovingGround(support.rigidbody, support.collider))
         {
             if (movingGroundBody == null)
             {
@@ -548,7 +616,7 @@ public sealed class PlayerController : MonoBehaviour
             return;
         }
 
-        if (isJumping || body.linearVelocity.y > 0f || largestPenetration <= 0.0001f)
+        if (isJumping || body.linearVelocity.y > 0f || largestPenetration <= TirePenetrationTolerance)
         {
             return;
         }
@@ -560,8 +628,14 @@ public sealed class PlayerController : MonoBehaviour
         }
     }
 
-    private bool TrySetMovingGround(Rigidbody supportBody)
+    private bool TrySetMovingGround(Rigidbody supportBody, Collider supportCollider)
     {
+        if (TryGetConveyor(supportCollider, out ConveyorBelt belt))
+        {
+            conveyorSupport = belt;
+            return true;
+        }
+
         if (!TryGetGroundMotion(supportBody, body.position, out movingGroundVelocity, out _))
         {
             return false;
@@ -572,6 +646,30 @@ public sealed class PlayerController : MonoBehaviour
             movingGroundBody = supportBody;
         }
         return true;
+    }
+
+    private static bool TryGetConveyor(Collider supportCollider, out ConveyorBelt belt)
+    {
+        belt = null;
+        return supportCollider != null && supportCollider.TryGetComponent(out belt) && belt.isActiveAndEnabled;
+    }
+
+    private void ApplyConveyorMotion()
+    {
+        if (conveyorSupport == null || movingGroundBody != null || !IsGrounded()
+            || (isJumping && body.linearVelocity.y > 0f))
+        {
+            // ベルトを離れたら、その時点の車体速度を慣性として残す。
+            conveyorCarryVelocity = Vector3.zero;
+            return;
+        }
+
+        Vector3 targetVelocity = Vector3.ProjectOnPlane(conveyorSupport.SurfaceVelocity, Vector3.up);
+        Vector3 nextVelocity = Vector3.MoveTowards(conveyorCarryVelocity, targetVelocity,
+            conveyorSupport.CarryAcceleration * Time.fixedDeltaTime);
+        body.linearVelocity += nextVelocity - conveyorCarryVelocity;
+        conveyorCarryVelocity = nextVelocity;
+        movingGroundVelocity = nextVelocity;
     }
 
     /// <summary>下り方向へ走行しているときだけ、近くの路面の傾きに上下速度を合わせます。</summary>
@@ -715,6 +813,11 @@ public sealed class PlayerController : MonoBehaviour
             }
         }
 
+        if (float.IsNegativeInfinity(groundHeight) && HasRecentCapsuleGroundContact())
+        {
+            groundHeight = capsuleGroundHeight;
+        }
+
         return !float.IsNegativeInfinity(groundHeight);
     }
 
@@ -732,15 +835,15 @@ public sealed class PlayerController : MonoBehaviour
             ContactPoint contact = collision.GetContact(i);
             float upDot = Vector3.Dot(contact.normal, Vector3.up);
             // 車輪部分の子カプセルも、プレイヤー本体と同じ Rigidbody に属する床接触として扱う。
-            if (movementCapsule != null
-                && upDot >= minGroundUpDot
+            if (upDot >= minGroundUpDot
                 && contact.thisCollider is CapsuleCollider capsule
                 && capsule.attachedRigidbody == body)
             {
                 if (lastCapsuleGroundContactTime != Time.fixedTime || contact.point.y >= capsuleGroundHeight)
                 {
                     capsuleGroundHeight = contact.point.y;
-                    capsuleGroundBody = contact.otherCollider.attachedRigidbody;
+                    capsuleGroundCollider = contact.otherCollider;
+                    capsuleGroundBody = capsuleGroundCollider.attachedRigidbody;
                 }
                 lastCapsuleGroundContactTime = Time.fixedTime;
             }
@@ -776,7 +879,7 @@ public sealed class PlayerController : MonoBehaviour
     {
         if (movementCapsule != null)
         {
-            return Time.fixedTime - lastCapsuleGroundContactTime <= Time.fixedDeltaTime * 1.5f;
+            return HasRecentCapsuleGroundContact();
         }
 
         foreach (TireController tire in tires)
@@ -789,6 +892,9 @@ public sealed class PlayerController : MonoBehaviour
 
         return false;
     }
+
+    private bool HasRecentCapsuleGroundContact() =>
+        Time.fixedTime - lastCapsuleGroundContactTime <= Time.fixedDeltaTime * 1.5f;
 
     /// <summary>物理本体を倒さず、子モデルへクリック旋回と前後リーンを反映します。</summary>
     private void UpdateVisualLean()

@@ -365,6 +365,7 @@ MonoBehaviour:
   maxForwardSpeed: 10
   clickTurnSpeed: 120
   maxDriveForce: 50
+  reverseDownhillAcceleration: 5
   inputReductionDecelerationForce: 10
   deadZoneDeceleration: 30
   jumpImpulse: 6.5
@@ -397,9 +398,9 @@ CapsuleCollider:
   m_Enabled: 1
   serializedVersion: 2
   m_Radius: 0.5
-  m_Height: 4.61
+  m_Height: 4.64
   m_Direction: 1
-  m_Center: {x: 0, y: 1.47, z: 0}
+  m_Center: {x: 0, y: 1.455, z: 0}
 --- !u!4 &6591332133857810293 stripped
 Transform:
   m_CorrespondingSourceObject: {fileID: -8679921383154817045, guid: 31b54b714a21e394fbe7beb6f7a3fb25, type: 3}

@@ -195,11 +195,25 @@ public class SplineMeshDeformer : MonoBehaviour
     // --- OPTIMIZATION CACHES ---
     private Mesh generatedMesh;
     private float currentConveyorOffset = 0f;
+#if UNITY_EDITOR
     private bool lastAnimateConveyor = false;
+#endif
     private BezierSpline.CurveDistanceMapper cachedMapper;
     private BezierSpline lastMapperSpline;
     private float lastMapperBendDensity;
     private double lastRebuildTime = 0;
+
+    private static double RebuildTime
+    {
+        get
+        {
+#if UNITY_EDITOR
+            return UnityEditor.EditorApplication.timeSinceStartup;
+#else
+            return Time.realtimeSinceStartupAsDouble;
+#endif
+        }
+    }
     private bool isInternalRebuild = false;
 
     [System.Serializable]
@@ -272,6 +286,7 @@ public class SplineMeshDeformer : MonoBehaviour
     private bool[] cachedCollIsRoad, cachedCollIsBoxProxy;
     private Material[] cachedCollMaterials;
 
+#if UNITY_EDITOR
     private void OnValidate()
     {
         // RESET: If user unchecks animateConveyor, reset the position to 0
@@ -299,6 +314,7 @@ public class SplineMeshDeformer : MonoBehaviour
     {
         if (this != null && spline != null) Deform();
     }
+#endif
 
     public void RefreshMixedMeshes(bool assetsChanged = false, bool geometryChanged = true)
     {
@@ -312,12 +328,16 @@ public class SplineMeshDeformer : MonoBehaviour
         
         // Throttle only if this is a frequent update (like typing or scrubbing)
         // BUT if it's a checkbox click (geometryChanged=true), we want immediate feedback.
-        double currentTime = UnityEditor.EditorApplication.timeSinceStartup;
+        double currentTime = RebuildTime;
         if (!geometryChanged && currentTime - lastRebuildTime < 0.1) return;
         lastRebuildTime = currentTime;
 
+#if UNITY_EDITOR
         UnityEditor.EditorApplication.delayCall -= BufferedDeform;
         UnityEditor.EditorApplication.delayCall += BufferedDeform;
+#else
+        Deform();
+#endif
     }
 
     /// <summary>
@@ -508,7 +528,7 @@ public class SplineMeshDeformer : MonoBehaviour
         try 
         {
             isInternalRebuild = true;
-            lastRebuildTime = UnityEditor.EditorApplication.timeSinceStartup;
+            lastRebuildTime = RebuildTime;
 
             if (generatedMesh == null)
             {
@@ -2232,11 +2252,13 @@ public class SplineMeshDeformer : MonoBehaviour
         staticMeshDirty = false;
     }
 
+#if UNITY_EDITOR
     private double lastColliderRequestTime = -1;
     private void RequestColliderUpdate()
     {
         lastColliderRequestTime = UnityEditor.EditorApplication.timeSinceStartup;
     }
+#endif
 
 
     
@@ -2257,8 +2279,10 @@ public class SplineMeshDeformer : MonoBehaviour
             mc.sharedMesh = null;
             mc.sharedMesh = meshToAssign;
             
+#if UNITY_EDITOR
             // Helpful for Editor visualization:
             if (!Application.isPlaying) UnityEditor.EditorUtility.SetDirty(mc);
+#endif
         }
     }
 
