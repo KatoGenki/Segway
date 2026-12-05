@@ -12,7 +12,7 @@ public sealed class SegwayRiderAnimation : MonoBehaviour
     public const string ForwardInputParameter = "ForwardInput";
 
     // この人物モデルのアニメーションを再生するAnimator。
-    [SerializeField] private Animator riderAnimator;
+    [SerializeField, Tooltip("人物モデルのアニメーションを再生する Animator です。空欄なら同じオブジェクトから取得します。")] private Animator riderAnimator;
     // PlayerControllerから受け取る、-1から1までの現在の前後入力。
     private float forwardInput;
     // PlayerControllerから入力を最後に受け取った時刻。未配置時は人物側の予備入力へ切り替えるために使う。
@@ -20,7 +20,7 @@ public sealed class SegwayRiderAnimation : MonoBehaviour
     // PlayerControllerがまだシーンにない場合の、マウス入力基準位置。
     private Vector2 mouseInputOrigin;
     // 人物側の予備入力で最大値になるまでのマウス縦移動量。PlayerControllerの既定値と合わせる。
-    [SerializeField, Min(1f)] private float fallbackMouseAccelerationSensitivity = 18f;
+    [SerializeField, Min(1f), Tooltip("PlayerController から入力が届かない場合に、前後入力が最大になるまでのマウス縦移動量です。")] private float fallbackMouseAccelerationSensitivity = 18f;
 
     /// <summary>Animator参照を補完し、停止状態をフレーム0から開始します。</summary>
     private void Awake()

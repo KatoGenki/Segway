@@ -9,25 +9,25 @@ public sealed class PlayerCameraController : MonoBehaviour
 {
     [Header("References")]
     // カメラが後方から追従し、画面中央に置く対象のTransform。
-    [SerializeField] private Transform target;
+    [SerializeField, Tooltip("カメラで追従する対象です。空欄ならシーン内の PlayerController を探します。")] private Transform target;
 
     [Header("Follow")]
     // プレイヤー原点からカメラが注視する高さ・位置の補正値。
-    [SerializeField] private Vector3 targetOffset = new(0f, 1.5f, 0f);
+    [SerializeField, Tooltip("対象の原点から注視点までのずれです。Y で注視点の高さを調整できます。")] private Vector3 targetOffset = new(0f, 1.5f, 0f);
     // 注視点からカメラまでの後方距離。
-    [SerializeField, Min(0.1f)] private float distance = 6f;
+    [SerializeField, Min(0.1f), Tooltip("注視点からカメラまでの距離です。")] private float distance = 6f;
     // カメラ位置だけにかける追従遅延。0なら即時追従。
-    [SerializeField, Min(0f)] private float positionSmoothTime = 0f;
+    [SerializeField, Min(0f), Tooltip("カメラ位置の追従をなめらかにする時間です（秒）。0 ですぐに追従します。")] private float positionSmoothTime = 0f;
 
     [Header("Rotation")]
     // キーボード操作時の1秒あたりの視点回転角度。
-    [SerializeField, Min(0f)] private float keyboardRotationSpeed = 120f;
+    [SerializeField, Min(0f), Tooltip("WASD または矢印キーで視点を回す速さです（度/秒）。")] private float keyboardRotationSpeed = 120f;
     // 右スティック操作時の1秒あたりの視点回転角度。
-    [SerializeField, Min(0f)] private float stickRotationSpeed = 180f;
+    [SerializeField, Min(0f), Tooltip("右スティックを最大に倒したときの視点回転速度です（度/秒）。")] private float stickRotationSpeed = 180f;
     // カメラを見下ろせる下向き角度の下限。
-    [SerializeField, Range(-89f, 0f)] private float minPitch = -30f;
+    [SerializeField, Range(-89f, 0f), Tooltip("対象を見上げる側の角度の下限です（度）。")] private float minPitch = -30f;
     // カメラを見上げられる上向き角度の上限。
-    [SerializeField, Range(0f, 89f)] private float maxPitch = 60f;
+    [SerializeField, Range(0f, 89f), Tooltip("対象を見下ろす側の角度の上限です（度）。")] private float maxPitch = 60f;
 
     // プレイヤーの周囲を回る水平方向の視点角度。
     private float yaw;

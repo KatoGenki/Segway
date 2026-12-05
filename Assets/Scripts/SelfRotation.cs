@@ -1,22 +1,25 @@
 using UnityEngine;
 
-/// <summary>このオブジェクトの位置を動かさず、一定の速さで回転させます。</summary>
+/// <summary>モデル全体の中心を固定したまま、一定の速さで回転させます。</summary>
 [DisallowMultipleComponent]
 public sealed class SelfRotation : MonoBehaviour
 {
-    [SerializeField, Tooltip("オブジェクトのローカル回転軸です。Y軸なら (0, 1, 0) を指定します。")]
+    [SerializeField, Tooltip("このオブジェクトのローカル回転軸です。Y軸ならコマのように、X軸やZ軸なら観覧車のように回ります。")]
     private Vector3 localAxis = Vector3.up;
 
-    [SerializeField, Tooltip("中心をずらす場合は、回転させるモデルを直下の子にして指定します。未指定なら自身の原点を中心に回ります。")]
+    [SerializeField, Tooltip("親を固定して子だけ回転させる場合は、直下の子を指定します。未指定なら自身とその子を回転させます。")]
     private Transform rotationTarget;
 
-    [SerializeField, Tooltip("このオブジェクトのローカル座標で指定する、子の回転中心です。Rotation Target を指定した場合に使います。")]
+    [SerializeField, Tooltip("(0, 0, 0) なら回転対象のモデル全体から中心を求めます。子を指定している場合は、親のローカル座標で中心を指定することもできます。")]
     private Vector3 localPivot = Vector3.zero;
 
     [SerializeField, Tooltip("1秒あたりの回転角度です。負の値にすると逆回転します。")]
     private float degreesPerSecond = 45f;
 
+    private Transform target;
     private Rigidbody body;
+    // 回転対象のローカル座標で、モデルと一緒に動く中心点を保持する。
+    private Vector3 targetLocalCenter;
 
     private void Awake()
     {
@@ -27,7 +30,11 @@ public sealed class SelfRotation : MonoBehaviour
             return;
         }
 
-        Transform target = rotationTarget != null ? rotationTarget : transform;
+        target = rotationTarget != null ? rotationTarget : transform;
+        targetLocalCenter = rotationTarget != null && !localPivot.Equals(Vector3.zero)
+            ? target.InverseTransformPoint(transform.TransformPoint(localPivot))
+            : GetModelCenter();
+
         target.TryGetComponent(out body);
         if (body == null && HasSolidCollider(target))
         {
@@ -40,6 +47,35 @@ public sealed class SelfRotation : MonoBehaviour
         {
             body.interpolation = RigidbodyInterpolation.Interpolate;
         }
+    }
+
+    private Vector3 GetModelCenter()
+    {
+        // 子メッシュの境界を回転対象の座標系に集め、組み立てた形状全体の中心を求める。
+        Vector3 min = Vector3.positiveInfinity;
+        Vector3 max = Vector3.negativeInfinity;
+        Matrix4x4 worldToTarget = target.worldToLocalMatrix;
+        foreach (Renderer renderer in target.GetComponentsInChildren<Renderer>())
+        {
+            if (!renderer.enabled || !(renderer is MeshRenderer || renderer is SkinnedMeshRenderer || renderer is SpriteRenderer))
+            {
+                continue;
+            }
+
+            Bounds bounds = renderer.localBounds;
+            Matrix4x4 toTarget = worldToTarget * renderer.localToWorldMatrix;
+            for (int corner = 0; corner < 8; corner++)
+            {
+                Vector3 point = toTarget.MultiplyPoint3x4(new Vector3(
+                    (corner & 1) == 0 ? bounds.min.x : bounds.max.x,
+                    (corner & 2) == 0 ? bounds.min.y : bounds.max.y,
+                    (corner & 4) == 0 ? bounds.min.z : bounds.max.z));
+                min = Vector3.Min(min, point);
+                max = Vector3.Max(max, point);
+            }
+        }
+
+        return float.IsPositiveInfinity(min.x) ? Vector3.zero : (min + max) * 0.5f;
     }
 
     private static bool HasSolidCollider(Transform target)
@@ -63,15 +99,9 @@ public sealed class SelfRotation : MonoBehaviour
             return;
         }
 
-        Quaternion step = GetRotationStep(Time.deltaTime);
-        if (rotationTarget == null)
-        {
-            transform.localRotation *= step;
-            return;
-        }
-
-        rotationTarget.localPosition = RotateTargetPosition(rotationTarget.localPosition, step);
-        rotationTarget.localRotation = step * rotationTarget.localRotation;
+        GetNextPose(target.position, target.rotation, Time.deltaTime,
+            out Vector3 position, out Quaternion rotation);
+        target.SetPositionAndRotation(position, rotation);
     }
 
     private void FixedUpdate()
@@ -81,8 +111,9 @@ public sealed class SelfRotation : MonoBehaviour
             return;
         }
 
-        GetNextBodyPose(out Vector3 position, out Quaternion rotation);
-        if (rotationTarget == null)
+        GetNextPose(body.position, body.rotation, Time.fixedDeltaTime,
+            out Vector3 position, out Quaternion rotation);
+        if (targetLocalCenter.Equals(Vector3.zero))
         {
             body.MoveRotation(rotation);
             return;
@@ -102,38 +133,31 @@ public sealed class SelfRotation : MonoBehaviour
             return false;
         }
 
-        GetNextBodyPose(out Vector3 nextPosition, out Quaternion nextRotation);
+        GetNextPose(body.position, body.rotation, Time.fixedDeltaTime,
+            out Vector3 nextPosition, out Quaternion nextRotation);
         rotationDelta = nextRotation * Quaternion.Inverse(body.rotation);
         Vector3 nextPoint = nextPosition + rotationDelta * (point - body.position);
         velocity = (nextPoint - point) / Time.fixedDeltaTime;
         return true;
     }
 
-    private void GetNextBodyPose(out Vector3 position, out Quaternion rotation)
+    private void GetNextPose(Vector3 currentPosition, Quaternion currentRotation, float deltaTime,
+        out Vector3 position, out Quaternion rotation)
     {
-        Quaternion step = GetRotationStep(Time.fixedDeltaTime);
-        if (rotationTarget == null)
-        {
-            position = body.position;
-            rotation = body.rotation * step;
-            return;
-        }
+        Vector3 worldAxis = rotationTarget == null ? currentRotation * localAxis : transform.TransformDirection(localAxis);
+        Quaternion step = Quaternion.AngleAxis(degreesPerSecond * deltaTime, worldAxis.normalized);
+        rotation = step * currentRotation;
 
-        // 親を動かさず、子の物理姿勢だけを親の座標上で回転させる。
-        Quaternion parentRotation = transform.rotation;
-        Vector3 localPosition = transform.InverseTransformPoint(body.position);
-        Quaternion worldStep = parentRotation * step * Quaternion.Inverse(parentRotation);
-        position = transform.TransformPoint(RotateTargetPosition(localPosition, step));
-        rotation = worldStep * body.rotation;
+        // 原点と中心の距離を回転前後で補正し、ワールド上の中心位置を保つ。
+        position = currentPosition + (GetCenterOffset(currentRotation) - GetCenterOffset(rotation));
     }
 
-    private Vector3 RotateTargetPosition(Vector3 localPosition, Quaternion step)
+    private Vector3 GetCenterOffset(Quaternion rotation)
     {
-        return localPivot + step * (localPosition - localPivot);
-    }
-
-    private Quaternion GetRotationStep(float deltaTime)
-    {
-        return Quaternion.AngleAxis(degreesPerSecond * deltaTime, localAxis.normalized);
+        Vector3 scaledCenter = Vector3.Scale(targetLocalCenter, target.localScale);
+        Transform parent = target.parent;
+        return parent == null
+            ? rotation * scaledCenter
+            : parent.TransformVector(Quaternion.Inverse(parent.rotation) * rotation * scaledCenter);
     }
 }

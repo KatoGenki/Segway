@@ -14,7 +14,7 @@ GameObject:
   - component: {fileID: 1700553861036804040}
   - component: {fileID: 6158511327172313422}
   m_Layer: 0
-  m_Name: New Spline Path
+  m_Name: LoadPre1
   m_TagString: Untagged
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
